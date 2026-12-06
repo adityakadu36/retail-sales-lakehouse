@@ -1,106 +1,178 @@
-# retail-sales-lakehouse
+# Retail Sales Lakehouse — Incremental Medallion Pipeline on Azure Databricks
 
-A medallion architecture lakehouse built on Databricks using the Olist Brazilian E-Commerce dataset. The project shows end-to-end data engineering work — from raw CSV ingestion to business-facing aggregated tables.
+An end-to-end **incremental** lakehouse built on Databricks with the Olist Brazilian E-Commerce dataset (100K+ orders, 9 source tables). New data arrives daily, is ingested exactly once with Auto Loader, merged into Silver with watermark-driven Delta MERGE, validated by a reusable data quality framework, and aggregated into Gold — where only the affected partitions are recomputed.
+
+![Pipeline Job Graph](docs/Job_Graph.png)
 
 ## What This Project Shows
 
-* End-to-end medallion pipeline — raw CSV ingestion, cleaning and standardisation, and final aggregations for reporting
-* Reusable data quality framework — 6 functions split into gates (raise on failure) and labellers (mark rows without raising)
-* Quarantine flow — invalid rows are moved to a separate schema with reasons, instead of being dropped silently
-* Four different aggregation patterns in Gold — time-based grouping, window functions (DENSE_RANK), multi-table joins, and conditional aggregation using CASE WHEN
-* Design decisions documented in each notebook — why each choice was made, not just what was done
-* Pipeline orchestrated as a Databricks Job — DAG with Bronze → Silver (parallel) → Gold dependencies, running end-to-end on Serverless
-  
-![Pipeline Job Graph](docs/Job_Graph.png)
+* **Incremental ingestion** — Auto Loader with checkpoints: each file is processed exactly once, re-runs load nothing twice
+* **Incremental transformation** — a high-water mark on Bronze `ingestion_time` + Delta MERGE upserts on single and composite keys
+* **Late-arriving data** — reviews arrive days after their orders and are merged into Silver when they land
+* **Data quality framework** — reusable gate and labeller functions, quarantine-and-continue design, append-only quarantine history
+* **Incremental Gold** — monthly revenue recomputes only the months touched by new or changed Silver rows
+* **Orchestration** — a parameterised Databricks Job: Release → Bronze → Silver → Gold
+* **Design decisions documented in every notebook** — why each choice was made, not just what was done
 
-## Architecture: Bronze → Silver → Gold
+## Architecture
 
-* **Bronze** — config-driven ingestion of 9 source tables with explicit schemas, lineage columns, and per-table error handling. Uses overwrite mode for idempotent re-runs.
-* **Silver** — cleans the data, removes duplicates, and applies the DQ framework. Two tables (orders and order_payments) move invalid rows to a separate `quarantine` schema with reasons. One table (products) joins to a category translation lookup with a fallback for missing values.
-* **Gold** — four tables for business reporting: monthly revenue, top products per category (window function), revenue by state (multi-table join), and order status funnel (conditional aggregation).
+```
+Kaggle CSVs
+   │  00_Batch_Splitter  — splits history into one folder per day (staging)
+   ▼
+staging/{table}/batch_date=YYYY-MM-DD/
+   │  Release            — releases the next N days into landing (source simulator)
+   ▼
+landing/{table}/batch_date=YYYY-MM-DD/
+   │  Bronze             — Auto Loader, append-only, exactly-once
+   ▼
+bronze.*  (+ batch_date, ingestion_time, source_file, _rescued_data)
+   │  Silver             — watermark read → clean → DQ → quarantine → MERGE
+   ▼
+silver.*  ──────────────►  quarantine.*  (rejected rows + reasons)
+   │  Gold               — affected-month MERGE / full recompute of small aggregates
+   ▼
+gold.*
+```
 
+### 1. Source simulator (Release)
+
+The Olist dataset is a single historical snapshot. To build and test a real incremental pipeline, it is replayed as a daily feed:
+
+* **`00_Batch_Splitter`** assigns every row a delivery day and writes one folder per day to `staging/`.
+  * Orders arrive on their purchase date; items, payments and customers arrive with their parent order.
+  * Reviews arrive on `review_creation_date` — days after the order — creating real **late-arriving data**.
+  * Products and sellers arrive on the first day they are sold, so referenced master data is always present.
+  * Validation fails the run if any row has no date or if staging row counts differ from the source.
+* **`Release`** copies the next N unreleased days from `staging/` to `landing/`.
+  * A `release_log` Delta table records released days, so each run continues where the last one stopped.
+  * Each day is logged immediately after it is copied, so a failed run resumes from the first unlogged day.
+  * `days_per_run` is a Job parameter (1 for daily runs, larger for a backfill).
+
+Static reference tables (geolocation, product category translation) are not split and are loaded in full.
+
+### 2. Bronze — Auto Loader ingestion
+
+* `cloudFiles` streaming read with `trigger(availableNow=True)` — processes all new files, then stops.
+* One checkpoint per table records processed files → exactly-once ingestion.
+* Explicit schemas; values that don't match the schema are kept in `_rescued_data` instead of becoming null.
+* `batch_date` is extracted from the file path; `ingestion_time` and `source_file` are added for lineage.
+* `multiLine` + `escape` options handle review comments that contain line breaks and quotes.
+* Append-only — deduplication and updates happen in Silver.
+
+### 3. Silver — watermark + MERGE
+
+Every Silver notebook follows the same flow:
+
+1. **Read new rows only** — Bronze rows with `ingestion_time` after the table's stored watermark.
+2. **Quarantine unparseable rows** (`_rescued_data` not null) → `quarantine.{table}_rescued`.
+3. **Clean and deduplicate** — keep the latest record per key with `row_number()`.
+4. **Split business-rule violations** → append to `quarantine.{table}` with `violation_reasons`.
+5. **Run DQ gates** on the clean batch.
+6. **MERGE** into `silver.{table}` (insert new keys, update existing ones).
+7. **Move the watermark** — only after the MERGE succeeds, so a failed run is simply reprocessed.
+
+| Silver table | Key | Notes |
+|---|---|---|
+| customers | `customer_id` | |
+| orders | `order_id` | event-sequence violations quarantined |
+| order_items | `(order_id, order_item_id)` | value-range gate on price / freight |
+| order_payments | `(order_id, payment_sequential)` | non-positive values quarantined |
+| order_reviews | `(review_id, order_id)` | late-arriving; invalid scores quarantined |
+| products | `product_id` | enriched from the static category lookup |
+| sellers | `seller_id` | |
+
+Watermarks for all tables live in one control table: `silver.pipeline_watermarks`.
+
+### 4. Gold
+
+| Gold table | Strategy | Why |
+|---|---|---|
+| `monthly_revenue` | **Incremental** — recompute affected months, MERGE on `year_month` | Time-partitioned; only months touched by new or changed rows need work |
+| `top_products_by_category` | Full recompute | Rankings depend on all sales — one sale can change the top 3 |
+| `revenue_by_state` | Full recompute | ~27 rows of all-time totals; status changes in Silver must be reflected |
+| `order_status_funnel` | Full recompute | One row of global totals |
+
+Monthly revenue finds affected months from Silver rows whose `silver_processed_at` is newer than its own watermark, so late reviews or a status change on an old order recompute the right month. If every order in an affected month is canceled, that month's row is deleted.
 
 ## Data Quality Framework
 
-A reusable module (`notebooks/utilities/silver_dq_checks.ipynb`) has the following functions:
+`notebooks/utilities/silver_dq_checks` — reusable functions:
 
 * **Gates** (raise on failure, stop the pipeline): `check_not_null`, `check_unique`, `check_row_count`, `check_event_sequence`, `check_value_range`
-* **Labellers** (mark rows for routing, do not raise): `identify_event_sequence_violations`
+* **Labellers** (mark rows for routing, never raise): `identify_event_sequence_violations`
 
-Every Silver table runs DQ checks before writing. After a quarantine split, the gates also run on the clean DataFrame as a final check.
+`check_row_count` accepts a table name (full load) or a DataFrame (incremental batch), so row counts are compared batch-to-batch.
+
+`notebooks/utilities/silver_incremental` — reusable incremental helpers: `read_new_bronze`, `set_watermark`, `quarantine_rescued`.
+
+## Running Incrementally
+
+| Run | Expected result |
+|---|---|
+| First run with `days_per_run = 120` | Backfill: Bronze loads 120 days, Silver tables are created, watermarks set |
+| Run again with no new release | Bronze appends 0 rows; Silver notebooks exit with `NO_NEW_DATA`; monthly revenue exits with `NO_CHANGES` |
+| Release 1 day, run again | Only that day's rows flow through; monthly revenue recomputes 1–2 months |
+
+## Tech Stack
+
+* Azure Databricks (Serverless) · Databricks Workflows
+* PySpark · Spark SQL · Python
+* Delta Lake (MERGE, append, Auto Loader)
+* Unity Catalog (schemas: bronze, silver, gold, quarantine)
 
 ## Dataset
 
 **Source:** [Olist Brazilian E-Commerce Public Dataset](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce)
 
-The dataset is not included in this repository. To run the pipeline:
-
-1. Download the 9 CSV files from the Kaggle link
-2. Upload them to a Unity Catalog Volume at `/Volumes/retail_lakehouse/bronze/retail_data/`
-
-## Tech Stack
-
-* Databricks (Free Edition with Serverless)
-* PySpark and Spark SQL
-* Delta Lake
-* Unity Catalog (4 schemas: bronze, silver, gold, quarantine)
+The dataset is not included in this repository.
 
 ## Setup
 
-Before running the pipeline notebooks for the first time:
-
-1. Run `notebooks/setup/00_create_catalog_schemas.ipynb` once to create the catalog and the four schemas.
-2. Upload the Olist CSV files to the Bronze Volume as mentioned above.
-
-Then run the notebooks in this order: Bronze → Silver → Gold.
-
-## Pipeline Orchestration
-
-The pipeline runs as a Databricks Job with the following dependency graph:
-
-- **Bronze ingestion** runs first (single task, reads CSVs into Bronze Delta tables)
-- **7 Silver tables** run in parallel after Bronze completes (independent of each other)
-- **4 Gold tables** run after their Silver dependencies (most depend on multiple Silver tables)
-
-Total end-to-end runtime: ~2 minutes on Serverless compute.
-
-## Project Status
-
-* Bronze — complete ✓ (9 tables, config-driven ingestion)
-* Silver — complete ✓ (7 tables; sellers and geolocation deferred — see design decisions below)
-* Gold — complete ✓ (4 tables across 4 patterns)
+1. Run `notebooks/setup/00_create_catalog_schemas` once to create the catalog and schemas.
+2. Download the 9 CSV files from Kaggle and upload them to `/Volumes/retail_lakehouse/bronze/retail_data/Dataset/`.
+3. Run `notebooks/release/00_Batch_Splitter` once to build the daily staging folders.
+4. Create the Databricks Job (Release → Bronze → Silver → Gold) with a job parameter `days_per_run`.
+5. First run with `days_per_run = 120` for the backfill, then `1` for daily runs.
 
 ## Design Decisions and Known Limitations
 
-* **`silver.geolocation` was not built** — the source table has many rows per zip code, which would cause row fan-out on join. The Gold tables do not need lat/long, so building this table would add complexity without any real benefit. This is a deliberate scope decision.
-* **Freight value calculation in Gold revenue tables** — revenue is calculated as `SUM(price + freight_value)` across all `order_items` rows. Each row is treated as a distinct unit, and its `price` and `freight_value` are both summed at the row level. This is documented in each Gold notebook header.
-* **Batch pipeline only** — overwrite mode is used everywhere, which is correct for a full-snapshot source. A future version with Autoloader for incremental ingestion and MERGE for upserts would be the natural next step.
+* **Simulated incremental source** — Olist is a static snapshot, so the Release notebook replays it day by day. The pipeline itself does not depend on the simulator; it reads whatever lands in `landing/`.
+* **Watermark on `ingestion_time` instead of streaming Silver** — explicit, easy to inspect and reset per table, and works with the existing batch DQ functions.
+* **Small Gold aggregates are fully recomputed** — incremental logic only where volume justifies it.
+* **`silver.geolocation` not built** — many rows per zip code would cause row fan-out on join, and no Gold table needs lat/long.
+* **Revenue = `SUM(price + freight_value)` per order_items row** — each row is treated as a distinct unit; documented in each Gold notebook.
+* **Category translation changes** — products already in Silver keep the old category name until they are reprocessed.
+
+## Repository Structure
 
 ```
 retail-sales-lakehouse/
 ├── README.md
-├── .gitignore
+├── docs/
+│   └── Job_Graph.png
 └── notebooks/
     ├── setup/
-    │   └── 00_create_catalog_schemas.ipynb
+    │   └── 00_create_catalog_schemas
+    ├── release/
+    │   ├── 00_Batch_Splitter
+    │   └── Release
     ├── utilities/
-    │   └── silver_dq_checks.ipynb
+    │   ├── silver_dq_checks
+    │   └── silver_incremental
     ├── bronze/
-    │   └── Bronze__Ingestion.ipynb
+    │   └── Bronze__Ingestion
     ├── silver/
-    │   ├── Silver_Customers.ipynb
-    │   ├── Silver_Orders.ipynb
-    │   ├── Silver_order_items.ipynb
-    │   ├── Silver_order_payments.ipynb
-    │   ├── Silver_products.ipynb
-    │   ├── Silver_reviews.ipynb
-    │   └── Silver_sellers.ipynb
+    │   ├── Silver_Customers
+    │   ├── Silver_Orders
+    │   ├── Silver_order_items
+    │   ├── Silver_order_payments
+    │   ├── Silver_products
+    │   ├── Silver_reviews
+    │   └── Silver_sellers
     └── gold/
-        ├── monthly_revenue.ipynb
-        ├── Top_Products_By_Category.ipynb
-        ├── Revenue_By_State.ipynb
-        └── Order_Status_Funnel.ipynb
+        ├── monthly_revenue
+        ├── Top_Products_By_Category
+        ├── Revenue_By_state
+        └── Order_Status_Funnel
 ```
-
-
-        
