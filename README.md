@@ -1,4 +1,4 @@
-# Retail Sales Lakehouse — Incremental Medallion Pipeline on Azure Databricks
+# Retail Sales Lakehouse — Incremental Medallion Pipeline on Databricks
 
 An end-to-end **incremental** lakehouse built on Databricks with the Olist Brazilian E-Commerce dataset (100K+ orders, 9 source tables). New data arrives daily, is ingested exactly once with Auto Loader, merged into Silver with watermark-driven Delta MERGE, validated by a reusable data quality framework, and aggregated into Gold — where only the affected partitions are recomputed.
 
